@@ -1,13 +1,13 @@
 import os
 import time
-from datetime import datetime 
+from datetime import datetime
 import streamlit as st
 from rag import (
     DATA_DIR, list_ollama_models, split_models,
-    index_exists, index_is_stale, build_index, load_index, ask, rewrite_question
+    index_exists, index_is_stale, build_index, load_index, ask, rewrite_question,
 )
 
-st.set_page_config(page_title="VaultQA", page_icon="", layout="wide")
+st.set_page_config(page_title="VaultQA", page_icon=":material/library_books:", layout="wide")
 st.title("VaultQA")
 
 
@@ -16,9 +16,33 @@ def get_db(embed_model):
     return load_index(embed_model)
 
 
+def _serialize_docs(docs):
+    out = []
+    for d in docs:
+        out.append({
+            "source": os.path.basename(d.metadata.get("source", "document")),
+            "page": d.metadata.get("page", 0) + 1,
+            "similarity": d.metadata.get("similarity"),
+            "snippet": d.page_content[:300] + ("..." if len(d.page_content) > 300 else ""),
+        })
+    return out
+
+
+def _render_sources(sources, label="Sources"):
+    if not sources:
+        return
+    with st.expander(label):
+        for s in sources:
+            title = f"{s['source']} (page {s['page']})"
+            if s.get("similarity") is not None:
+                title += f" · relevance {s['similarity']:.0%}"
+            st.caption(title)
+            st.text(s["snippet"])
+
+
 # ---------- Sidebar: settings ----------
 with st.sidebar:
-    st.header("⚙️ Settings")
+    st.header("Settings", anchor=False)
 
     try:
         installed = list_ollama_models()
@@ -36,11 +60,11 @@ with st.sidebar:
     llm_model = st.selectbox("Chat model", chat_models)
     embed_model = st.selectbox("Embedding model", embed_models)
 
-    if st.button("🔄 Refresh models", use_container_width=True):
-        st.rerun()   # rerunning the script re-reads the model list from Ollama
-    st.caption(f"{len(installed)} model(s) installed in Ollama")    
+    if st.button("Refresh models", icon=":material/refresh:", width="stretch"):
+        st.rerun()
+    st.caption(f"{len(installed)} model(s) installed in Ollama")
 
-    k = st.slider("Chunks to retrieve (k)", 1, 8, 3)
+    k = st.slider("Chunks to retrieve (k)", 1, 12, 5)
     temperature = st.slider("Temperature", 0.0, 1.0, 0.0, 0.1)
     num_ctx = st.select_slider("Context window", [2048, 4096, 8192, 16384], value=8192)
 
@@ -48,18 +72,16 @@ with st.sidebar:
         "Chat memory", value=True,
         help="Rewrites follow-up questions so they make sense on their own. "
              "Adds one short LLM call per question.",
-    )    
-    
-
-    max_distance = st.slider(
-        "Relevance cutoff (lower = stricter)", 0.3, 2.0, 1.0, 0.05,
-        help="Chunks farther than this from the question are ignored. "
-             "If nothing passes, the app says it couldn't find an answer.",
     )
 
+    min_similarity = st.slider(
+        "Minimum relevance (higher = stricter)", 0.0, 1.0, 0.35, 0.05,
+        help="Cosine similarity cutoff. Borderline questions are passed to the chat model "
+             "so it can still answer when relevant. Set to 0% to disable filtering.",
+    )
 
     st.divider()
-    st.subheader("📄 Documents")
+    st.subheader("Documents", anchor=False)
 
     # this key resets the uploader after each save
     if "uploader_key" not in st.session_state:
@@ -91,22 +113,22 @@ with st.sidebar:
         if not pdf_files:
             st.caption("No PDFs yet.")
         for f in pdf_files:
-            c1, c2 = st.columns([4, 1])
+            c1, c2 = st.columns([3, 2], vertical_alignment="center")
             c1.caption(f)
-            if c2.button("🗑️", key=f"del_{f}"):
+            if c2.button("Delete", key=f"del_{f}", icon=":material/delete:", type="tertiary"):
                 os.remove(os.path.join(DATA_DIR, f))
                 st.rerun()
 
     has_index = index_exists(embed_model)
     stale = has_index and index_is_stale(embed_model)
     if not has_index:
-        st.caption("Index: ❌ not built for this embedding model")
+        st.caption(":red[Index: not built for this embedding model]")
     elif stale:
-        st.caption("Index: ⚠️ out of date")
+        st.caption(":orange[Index: out of date — rebuild recommended]")
     else:
-        st.caption("Index: ✅ ready")
+        st.caption(":green[Index: ready]")
 
-    if st.button("🔄 Build / rebuild index", use_container_width=True):
+    if st.button("Build / rebuild index", icon=":material/build:", width="stretch"):
         try:
             with st.spinner(f"Embedding with {embed_model}..."):
                 pages, chunks = build_index(embed_model)
@@ -128,14 +150,15 @@ with st.sidebar:
             who = "You" if m["role"] == "user" else "Assistant"
             lines.append(f"**{who}:** {m['content']}\n")
         st.download_button(
-            "⬇️ Export chat",
+            "Export chat",
             "\n".join(lines),
             file_name=f"chat_{now:%Y%m%d_%H%M}.md",
             mime="text/markdown",
-            use_container_width=True,
+            icon=":material/download:",
+            width="stretch",
         )
 
-    if st.button("🗑️ Clear chat", use_container_width=True):
+    if st.button("Clear chat", icon=":material/delete_sweep:", width="stretch"):
         st.session_state.messages = []
         st.rerun()
 
@@ -145,29 +168,41 @@ if not index_exists(embed_model):
     st.stop()
 
 if stale:
-    st.warning("Your documents changed since this index was built. "
-               "Click **Build / rebuild index** so answers use the latest files.")    
+    st.warning(
+        "Your documents or index settings changed since this index was built. "
+        "Click **Build / rebuild index** in the sidebar for best results."
+    )
 
 db = get_db(embed_model)
-st.caption(f"Chat: `{llm_model}` · Embeddings: `{embed_model}` · k={k}")
+st.caption(f"Chat: `{llm_model}` · Embeddings: `{embed_model}` · k={k} · min relevance={min_similarity:.0%}")
 
 if "messages" not in st.session_state:
     st.session_state.messages = []
 
 for m in st.session_state.messages:
     with st.chat_message(m["role"]):
+        if m.get("rewritten"):
+            st.caption(f":material/search: Searched for: *{m['rewritten']}*")
         st.markdown(m["content"])
+        if m.get("meta"):
+            st.caption(m["meta"])
+        if m.get("sources"):
+            _render_sources(m["sources"], m.get("sources_label", "Sources"))
 
-if question := st.chat_input("Ask a question about the documents"):
+if question := st.chat_input("Ask a question about the documents", submit_mode="disable"):
     st.session_state.messages.append({"role": "user", "content": question})
     with st.chat_message("user"):
         st.markdown(question)
+
+    rewritten_display = None
+    meta = None
+    sources_data = []
+    sources_label = "Sources"
 
     with st.chat_message("assistant"):
         try:
             t0 = time.time()
 
-            # --- new: chat memory ---
             standalone = question
             if use_memory:
                 history = [
@@ -177,27 +212,34 @@ if question := st.chat_input("Ask a question about the documents"):
                 with st.spinner("Understanding your question..."):
                     standalone = rewrite_question(question, history, llm_model)
                 if standalone != question:
-                    st.caption(f"🔎 Searching for: *{standalone}*")
+                    rewritten_display = standalone
+                    st.caption(f":material/search: Searched for: *{standalone}*")
 
-            # --- changed: pass `standalone` instead of `question` ---
-            stream, sources = ask(standalone, db, llm_model, k, temperature, num_ctx, max_distance)
+            stream, matched, rejected = ask(
+                standalone, db, llm_model, k, temperature, num_ctx, min_similarity
+            )
 
-            # --- unchanged from here ---
             answer = st.write_stream(stream)
             elapsed = time.time() - t0
-            st.caption(f"⏱ {elapsed:.1f}s · {llm_model}")
-            if sources:
-                with st.expander("Sources"):
-                    for s in sources:
-                        page = s.metadata.get("page", 0) + 1
-                        label = f"{s.metadata.get('source')} (page {page})"
-                        score = s.metadata.get("score")
-                        if score is not None:
-                            label += f" · distance {score:.2f}"
-                        st.caption(label)
-                        st.text(s.page_content[:300] + "...")
+            meta = f"{elapsed:.1f}s · {llm_model}"
+            st.caption(meta)
+
+            if matched:
+                sources_data = _serialize_docs(matched)
+                sources_label = f"Sources ({len(matched)})"
+            elif rejected:
+                sources_data = _serialize_docs(rejected)
+                sources_label = f"Nearest chunks below cutoff ({len(rejected)})"
+            _render_sources(sources_data, sources_label)
         except Exception as e:
             answer = f"Error: {e}"
             st.error(answer)
 
-    st.session_state.messages.append({"role": "assistant", "content": answer})
+    st.session_state.messages.append({
+        "role": "assistant",
+        "content": answer,
+        "rewritten": rewritten_display,
+        "meta": meta,
+        "sources": sources_data,
+        "sources_label": sources_label,
+    })
