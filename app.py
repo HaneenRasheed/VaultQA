@@ -1,4 +1,5 @@
 import os
+import re
 import time
 from datetime import datetime
 import streamlit as st
@@ -16,14 +17,39 @@ def get_db(embed_model):
     return load_index(embed_model)
 
 
+def _sanitize_filename(name):
+    """Strip path parts and unsafe characters from an uploaded PDF filename."""
+    base = os.path.basename(name.replace("\\", "/"))
+    stem, ext = os.path.splitext(base)
+    stem = re.sub(r"[^A-Za-z0-9._ ()-]", "_", stem)
+    stem = re.sub(r"_+", "_", stem)
+    stem = re.sub(r"\s+", " ", stem).strip(" ._-")
+    if not stem:
+        stem = "document"
+    ext = ext.lower() if ext.lower() == ".pdf" else ".pdf"
+    return f"{stem}{ext}"
+
+
+def _unique_path(directory, filename):
+    """Avoid overwriting an existing file by appending _1, _2, etc."""
+    stem, ext = os.path.splitext(filename)
+    candidate = filename
+    n = 1
+    while os.path.exists(os.path.join(directory, candidate)):
+        candidate = f"{stem}_{n}{ext}"
+        n += 1
+    return os.path.join(directory, candidate), candidate
+
+
 def _serialize_docs(docs):
     out = []
     for d in docs:
         out.append({
+            "ref": d.metadata.get("ref"),
             "source": os.path.basename(d.metadata.get("source", "document")),
             "page": d.metadata.get("page", 0) + 1,
             "similarity": d.metadata.get("similarity"),
-            "snippet": d.page_content[:300] + ("..." if len(d.page_content) > 300 else ""),
+            "text": d.page_content,
         })
     return out
 
@@ -33,11 +59,12 @@ def _render_sources(sources, label="Sources"):
         return
     with st.expander(label):
         for s in sources:
-            title = f"{s['source']} (page {s['page']})"
+            prefix = f"[{s['ref']}] " if s.get("ref") is not None else ""
+            title = f"{prefix}{s['source']} (page {s['page']})"
             if s.get("similarity") is not None:
                 title += f" · relevance {s['similarity']:.0%}"
             st.caption(title)
-            st.text(s["snippet"])
+            st.text(s.get("text", s.get("snippet", "")))
 
 
 # ---------- Sidebar: settings ----------
@@ -93,13 +120,21 @@ with st.sidebar:
     )
     if uploads:
         os.makedirs(DATA_DIR, exist_ok=True)
+        saved_names = []
+        renamed_notes = []
         for f in uploads:
-            with open(os.path.join(DATA_DIR, f.name), "wb") as out:
+            safe_name = _sanitize_filename(f.name)
+            dest_path, final_name = _unique_path(DATA_DIR, safe_name)
+            with open(dest_path, "wb") as out:
                 out.write(f.getbuffer())
+            saved_names.append(final_name)
+            if final_name != f.name:
+                renamed_notes.append(f"`{f.name}` → `{final_name}`")
         st.session_state.uploader_key += 1
-        st.session_state.upload_msg = (
-            f"Saved {len(uploads)} file(s). Rebuild the index to include them."
-        )
+        msg = f"Saved {len(saved_names)} file(s). Rebuild the index to include them."
+        if renamed_notes:
+            msg += " Renamed: " + ", ".join(renamed_notes) + "."
+        st.session_state.upload_msg = msg
         st.rerun()
 
     if "upload_msg" in st.session_state:
@@ -148,7 +183,18 @@ with st.sidebar:
         ]
         for m in msgs:
             who = "You" if m["role"] == "user" else "Assistant"
+            if m.get("rewritten"):
+                lines.append(f"*Searched for: {m['rewritten']}*\n")
             lines.append(f"**{who}:** {m['content']}\n")
+            if m.get("sources"):
+                lines.append(f"**{m.get('sources_label', 'Sources')}:**")
+                for s in m["sources"]:
+                    prefix = f"[{s['ref']}] " if s.get("ref") is not None else ""
+                    item = f"- {prefix}{s['source']} (page {s['page']})"
+                    if s.get("similarity") is not None:
+                        item += f" · relevance {s['similarity']:.0%}"
+                    lines.append(item)
+                lines.append("")
         st.download_button(
             "Export chat",
             "\n".join(lines),

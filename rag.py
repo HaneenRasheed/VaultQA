@@ -16,9 +16,9 @@ INDEX_VERSION = 2
 EMBED_HINTS = ("embed", "bge", "minilm", "mxbai", "arctic", "e5", "gte")
 
 PROMPT = ChatPromptTemplate.from_template("""You are a helpful, thorough assistant answering questions about the user's documents.
-Answer using ONLY the context below. Combine information from all relevant excerpts to give a complete, well-structured answer (use bullet points when listing multiple items, and include supporting details from the context).
+Answer using ONLY the context excerpts below. Combine information from all relevant excerpts to give a complete, well-structured answer (use bullet points when listing multiple items, and include supporting details from the context).
 For broad or open-ended questions (such as summaries, main points, takeaways, or what the document is about), synthesize all key topics present in the context.
-Mention page numbers when helpful (e.g. "page 7").
+Cite the supporting excerpt number(s) in square brackets (e.g. [1] or [2][3]) using ONLY the numbers shown below. Do not write page numbers or filenames yourself.
 If the context genuinely does not contain the information needed to answer, say "I couldn't find that in the documents." and do not invent facts.
 
 Context:
@@ -180,9 +180,39 @@ def load_index(embed_model):
     )
 
 
+_FOLLOWUP_START_RE = re.compile(
+    r"^(and|also|but|or|so|then|what about|how about|tell me more|explain more|elaborate|continue|more on|why|when|where)\b",
+    re.IGNORECASE,
+)
+_FOLLOWUP_PRONOUN_RE = re.compile(
+    r"\b(it|its|they|them|their|theirs|he|him|his|she|her|hers|those|these|same|former|latter|above|else|more)\b",
+    re.IGNORECASE,
+)
+_STANDALONE_DEMO_RE = re.compile(
+    r"\b(this|that)\s+(?!document|pdf|file|report|presentation|paper|slide|slides|guide|deck|book|article|text)\w+",
+    re.IGNORECASE,
+)
+
+
+def _needs_rewrite(question, history):
+    """Heuristic check to skip extra LLM rewrite calls for standalone questions."""
+    if not history:
+        return False
+    q = question.strip()
+    if len(q.split()) <= 3:
+        return True
+    if _FOLLOWUP_START_RE.search(q):
+        return True
+    if _FOLLOWUP_PRONOUN_RE.search(q):
+        return True
+    if _STANDALONE_DEMO_RE.search(q):
+        return True
+    return False
+
+
 def rewrite_question(question, history, llm_model, max_turns=6):
     """Turn a follow-up into a standalone question using recent chat history."""
-    if not history:
+    if not _needs_rewrite(question, history):
         return question
     recent = history[-max_turns:]
     text = "\n".join(f"{m['role'].title()}: {m['content'][:500]}" for m in recent)
@@ -227,10 +257,9 @@ def ask(question, db, llm_model, k=5, temperature=0.0, num_ctx=8192, min_similar
         return iter([msg]), [], rejected
 
     context_blocks = []
-    for d in matched:
-        src = os.path.basename(d.metadata.get("source", "document"))
-        page = d.metadata.get("page", 0) + 1
-        context_blocks.append(f"[Source: {src}, page {page}]\n{d.page_content}")
+    for i, d in enumerate(matched, start=1):
+        d.metadata["ref"] = i
+        context_blocks.append(f"[{i}]\n{d.page_content}")
     context = "\n\n".join(context_blocks)
 
     llm = ChatOllama(
