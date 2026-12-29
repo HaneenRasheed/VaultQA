@@ -3,6 +3,10 @@ langchain-community
 langchain-ollama
 langchain-text-splitters
 faiss-cpu
+pymupdf
+rank-bm25
+flashrank
+tokenizers<1
 pypdf
 streamlit
 requests

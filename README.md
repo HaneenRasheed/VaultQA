@@ -6,7 +6,9 @@ VaultQA is a Retrieval-Augmented Generation (RAG) app that answers questions abo
 
 ## Features
 
-- **Grounded answers** synthesized across retrieved excerpts, with a fallback when the context doesn't answer the question
+- **Hybrid search (FAISS + BM25)** fused with Reciprocal Rank Fusion (RRF), so both semantic questions and exact keyword lookups work well
+- **Optional FlashRank reranking** (lightweight local ONNX cross-encoder, no PyTorch required) to reorder top candidates for higher precision
+- **Layout-aware PDF parsing & adaptive chunking** via PyMuPDF (reading-order sorting, table extraction, slide-friendly page chunks vs prose chunks, deduplication, and optional Tesseract OCR fallback)
 - **Numbered source citations** (`[1]`, `[2]`, ...) mapped in code to file name, page number, relevance score, and the full retrieved chunk text
 - **Choose models in the UI**: pick any installed Ollama chat model and embedding model from dropdowns, with a refresh button
 - **Model-aware task prefixes**: automatically applies `search_document:` / `search_query:` for `nomic-embed` models and `passage:` / `query:` for `e5` models
@@ -21,21 +23,20 @@ VaultQA is a Retrieval-Augmented Generation (RAG) app that answers questions abo
 ## How it works
 
 ```
-PDFs → Clean & chunk → Prefixed embeddings → FAISS index
-                                                  │
-Question → (Optional rewrite) → Query embedding → Similarity search → Top-k chunks
-                                                                          │
-                          Prompt ([1], [2] excerpts + question) → LLM → Answer + sources
+PDFs → PyMuPDF (sort + tables + optional OCR) → Adaptive chunking → Prefixed embeddings → FAISS + BM25
+                                                                                              │
+Question → (Optional rewrite) → Hybrid RRF (FAISS + BM25) → (Optional FlashRank rerank) → Top-k
+                                                                                              │
+                                         Prompt ([1], [2] excerpts + question) → LLM → Answer + sources
 ```
 
-1. **Load & clean**: PDFs in `data/` are read with `PyPDFDirectoryLoader`; stray whitespace and null bytes are cleaned and empty pages are skipped.
-2. **Chunk**: `RecursiveCharacterTextSplitter` splits text into 800-character chunks with 150 characters of overlap.
-3. **Embed**: each chunk is embedded with the selected Ollama embedding model (applying task prefixes where appropriate).
-4. **Store**: L2-normalized vectors are saved in a FAISS index at `faiss_index/<embedding-model>/`, along with a `manifest.json` snapshot.
-5. **Rewrite (if follow-up)**: when chat memory is enabled and a question looks like a follow-up, it is rewritten into a standalone query before retrieval.
-6. **Retrieve**: the question is embedded and the top-`k` chunks are scored by cosine similarity (converted from squared L2 distance). Chunks below the minimum relevance cutoff are filtered out and shown separately as below-cutoff candidates.
-7. **Generate**: matching chunks are numbered `[1]`, `[2]`, ... and sent to the selected chat model with a grounded synthesis prompt.
-8. **Respond**: the answer streams into the UI with exact numbered source citations and full chunk text preserved in chat history and Markdown exports.
+1. **Load & clean**: PDFs in `data/` are parsed with PyMuPDF (`sort=True` reading order + table extraction); pages with little selectable text trigger an optional Tesseract OCR fallback if installed.
+2. **Adaptive chunk**: slide decks (short average page length) stay intact per slide; dense prose PDFs split on headings/paragraphs (800 chars, 150 overlap); duplicate chunks are removed.
+3. **Embed & index**: each chunk is embedded with the selected Ollama embedding model (applying task prefixes where appropriate) and stored in a FAISS index at `faiss_index/<embedding-model>/` with `manifest.json`. A BM25 keyword index is built directly from the stored chunks on load.
+4. **Rewrite (if follow-up)**: when chat memory is enabled and a question looks like a follow-up, it is rewritten into a standalone query before retrieval.
+5. **Hybrid retrieve & rerank**: FAISS semantic matches and BM25 exact-keyword matches are fused via Reciprocal Rank Fusion (RRF), optionally reranked with FlashRank (`ms-marco-TinyBERT-L-2-v2`), and filtered by the minimum relevance cutoff (exact keyword matches still pass).
+6. **Generate**: matching chunks are numbered `[1]`, `[2]`, ... and sent to the selected chat model with a grounded synthesis prompt.
+7. **Respond**: the answer streams into the UI with exact numbered source citations (`hybrid`/`semantic`/`keyword`, semantic score, optional rerank score) and full chunk text preserved in chat history and Markdown exports.
 
 ## Tech stack
 
@@ -44,8 +45,9 @@ Question → (Optional rewrite) → Query embedding → Similarity search → To
 | Language | Python 3.10 to 3.13 |
 | Orchestration | LangChain |
 | LLM and embeddings | Ollama (for example `phi4-mini`, `nomic-embed-text`) |
-| Vector store | FAISS (CPU) |
-| PDF parsing | pypdf |
+| Vector store & keyword search | FAISS (CPU) + `rank-bm25` (RRF) |
+| Reranking | FlashRank (optional, local ONNX) |
+| PDF parsing | PyMuPDF (optional Tesseract OCR fallback) |
 | UI | Streamlit |
 
 ## Getting started
@@ -117,7 +119,8 @@ vaultQA/
 | Temperature | Sidebar | 0.0 | Keep low for factual answers |
 | Context window | Sidebar | 8192 | Prevents silent truncation of context |
 | Chat memory | Sidebar | On | Rewrites follow-up questions only when needed |
-| Minimum relevance | Sidebar | 35% | Cosine similarity cutoff (set to 0% to disable) |
+| Rerank results | Sidebar | On | Lightweight FlashRank cross-encoder reranking |
+| Minimum relevance | Sidebar | 35% | Cosine similarity cutoff (keyword hits still pass; 0% disables) |
 | Chunk size / overlap | `rag.py` (`build_index`) | 800 / 150 | Rebuild the index after changing |
 | Ollama URL | `rag.py` (`OLLAMA_URL`) | `http://localhost:11434` | Used for discovery, embeddings, and generation |
 
@@ -144,7 +147,7 @@ vaultQA/
 
 ## Limitations
 
-- PDF only, and no OCR for scanned documents
+- PDF only; OCR requires installing `tesseract` + `pytesseract` separately
 - Answer quality depends on the local model size and hardware
 - Rebuilding re-embeds all documents (no incremental indexing yet)
 

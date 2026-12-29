@@ -1,8 +1,12 @@
 import os
 import re
 import json
+import shutil
 import requests
-from langchain_community.document_loaders import PyPDFDirectoryLoader
+from dataclasses import dataclass
+import pymupdf
+from rank_bm25 import BM25Okapi
+from langchain_core.documents import Document
 from langchain_core.embeddings import Embeddings
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_ollama import OllamaEmbeddings, ChatOllama
@@ -12,8 +16,28 @@ from langchain_core.prompts import ChatPromptTemplate
 OLLAMA_URL = "http://localhost:11434"
 DATA_DIR = "data"
 INDEX_ROOT = "faiss_index"
-INDEX_VERSION = 2
+RERANK_CACHE_DIR = os.path.join(INDEX_ROOT, ".flashrank_cache")
+RERANK_MODEL = "ms-marco-TinyBERT-L-2-v2"
+INDEX_VERSION = 3
+PARSER_NAME = "pymupdf-sort"
+SLIDE_AVG_CHARS = 900
+MIN_TEXT_CHARS = 20
+RRF_K = 60
 EMBED_HINTS = ("embed", "bge", "minilm", "mxbai", "arctic", "e5", "gte")
+
+_STOPWORDS = frozenset({
+    "a", "an", "the", "and", "or", "but", "in", "on", "at", "to", "for", "of",
+    "with", "by", "from", "as", "is", "are", "was", "were", "be", "been", "being",
+    "have", "has", "had", "do", "does", "did", "will", "would", "could", "should",
+    "may", "might", "can", "this", "that", "these", "those", "it", "its", "what",
+    "which", "who", "whom", "whose", "when", "where", "why", "how", "about", "into",
+    "me", "my", "we", "our", "you", "your", "they", "them", "their", "there", "here",
+    "some", "any", "all", "tell", "give", "show", "explain", "list", "please",
+    "made", "make", "get", "got", "one", "also", "like", "more", "most",
+})
+
+_RANKER = None
+_RANKER_FAILED = False
 
 PROMPT = ChatPromptTemplate.from_template("""You are a helpful, thorough assistant answering questions about the user's documents.
 Answer using ONLY the context excerpts below. Combine information from all relevant excerpts to give a complete, well-structured answer (use bullet points when listing multiple items, and include supporting details from the context).
@@ -36,6 +60,15 @@ Chat history:
 Follow-up question: {question}
 
 Standalone question:""")
+
+
+@dataclass
+class HybridStore:
+    """Pairs a FAISS vector store with an in-memory BM25 keyword index."""
+    faiss_db: FAISS
+    docs: list
+    bm25: BM25Okapi | None
+    doc_keys: list
 
 
 class PrefixedEmbeddings(Embeddings):
@@ -69,16 +102,199 @@ def _make_embeddings(embed_model):
 
 
 def _clean_text(text):
-    """Normalize stray PDF whitespace and control characters."""
+    """Normalize stray PDF whitespace, alignment padding, and control characters."""
     text = text.replace("\x00", "")
     text = re.sub(r"[ \t]+", " ", text)
+    text = "\n".join(line.strip() for line in text.splitlines())
     text = re.sub(r"\n{3,}", "\n\n", text)
     return text.strip()
+
+
+def _tokenize(text):
+    """Lowercase alphanumeric tokens (retains numbers like '12' or '2026')."""
+    return re.findall(r"[a-z0-9]+", text.lower())
+
+
+def _meaningful_tokens(text):
+    return [t for t in _tokenize(text) if t not in _STOPWORDS and len(t) > 1]
+
+
+def _doc_key(doc):
+    """Stable key identifying a chunk across FAISS and BM25."""
+    return (
+        doc.metadata.get("source", ""),
+        doc.metadata.get("page", 0),
+        hash(doc.page_content),
+    )
 
 
 def _l2_sq_to_similarity(score):
     """Convert squared L2 distance of unit vectors to cosine similarity in [0, 1]."""
     return max(0.0, min(1.0, 1.0 - float(score) / 2.0))
+
+
+def _ocr_available():
+    if shutil.which("tesseract") is None:
+        return False
+    try:
+        import pytesseract  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+def _ocr_page(page):
+    """Run Tesseract OCR on a PyMuPDF page when selectable text is missing."""
+    import io
+    from PIL import Image
+    import pytesseract
+
+    pix = page.get_pixmap(dpi=200)
+    img = Image.open(io.BytesIO(pix.tobytes("png")))
+    return _clean_text(pytesseract.image_to_string(img))
+
+
+def _extract_tables_markdown(page):
+    """Append compact markdown tables when real multi-column tables are detected."""
+    tables_md = []
+    try:
+        found = page.find_tables()
+    except Exception:
+        return []
+    for table in found.tables:
+        if table.row_count >= 2 and table.col_count >= 2:
+            md = table.to_markdown().strip()
+            if md:
+                tables_md.append(md)
+    return tables_md
+
+
+def _load_pdfs(data_dir):
+    """Load PDFs with PyMuPDF (reading-order sorted) and optional OCR fallback."""
+    if not os.path.isdir(data_dir):
+        return [], []
+    pdf_files = sorted(f for f in os.listdir(data_dir) if f.lower().endswith(".pdf"))
+    can_ocr = _ocr_available()
+    docs = []
+    ocr_skipped = []
+
+    for fname in pdf_files:
+        path = os.path.join(data_dir, fname)
+        with pymupdf.open(path) as pdf:
+            for page_idx, page in enumerate(pdf):
+                text = _clean_text(page.get_text("text", sort=True))
+                used_ocr = False
+
+                if len(text) < MIN_TEXT_CHARS:
+                    if can_ocr:
+                        ocr_text = _ocr_page(page)
+                        if len(ocr_text) >= MIN_TEXT_CHARS:
+                            text = ocr_text
+                            used_ocr = True
+                    if not text or len(text) < MIN_TEXT_CHARS:
+                        ocr_skipped.append(f"{fname} (page {page_idx + 1})")
+                        if not text:
+                            continue
+
+                tables_md = _extract_tables_markdown(page)
+                if tables_md:
+                    # Only append tables that carry text not already trivially duplicated
+                    extra = [t for t in tables_md if t[:40] not in text]
+                    if extra:
+                        text = text + "\n\n" + "\n\n".join(extra)
+
+                meta = {"source": fname, "page": page_idx}
+                if used_ocr:
+                    meta["ocr"] = True
+                docs.append(Document(page_content=text, metadata=meta))
+
+    return docs, ocr_skipped
+
+
+def _chunk_documents(docs, chunk_size=800, chunk_overlap=150):
+    """Adaptive chunking: keep slide pages intact; split dense prose semantically."""
+    by_source = {}
+    for d in docs:
+        by_source.setdefault(d.metadata.get("source", ""), []).append(d)
+
+    prose_splitter = RecursiveCharacterTextSplitter(
+        chunk_size=chunk_size,
+        chunk_overlap=chunk_overlap,
+        separators=["\n## ", "\n# ", "\n\n", "\n", ". ", " ", ""],
+    )
+    slide_overflow_limit = int(chunk_size * 1.4)
+
+    chunks = []
+    seen = set()
+
+    for _, file_docs in sorted(by_source.items()):
+        avg_chars = sum(len(d.page_content) for d in file_docs) / max(len(file_docs), 1)
+        is_slide_deck = avg_chars < SLIDE_AVG_CHARS
+
+        for d in file_docs:
+            if is_slide_deck and len(d.page_content) <= slide_overflow_limit:
+                d.metadata["chunk_type"] = "slide"
+                candidates = [d]
+            else:
+                split_docs = prose_splitter.split_documents([d])
+                for s in split_docs:
+                    s.metadata["chunk_type"] = "slide" if is_slide_deck else "prose"
+                candidates = split_docs
+
+            for c in candidates:
+                body = c.page_content.strip()
+                if not body:
+                    continue
+                norm = re.sub(r"\s+", " ", body.lower())
+                if norm in seen:
+                    continue
+                seen.add(norm)
+                chunks.append(c)
+
+    return chunks
+
+
+def _get_ranker():
+    """Lazy-load FlashRank ONNX cross-encoder; returns None if unavailable/offline."""
+    global _RANKER, _RANKER_FAILED
+    if _RANKER is not None:
+        return _RANKER
+    if _RANKER_FAILED:
+        return None
+    try:
+        from flashrank import Ranker
+        os.makedirs(RERANK_CACHE_DIR, exist_ok=True)
+        _RANKER = Ranker(model_name=RERANK_MODEL, cache_dir=RERANK_CACHE_DIR)
+        return _RANKER
+    except Exception:
+        _RANKER_FAILED = True
+        return None
+
+
+def _rerank_docs(question, docs):
+    """Reorder candidate chunks with FlashRank; gracefully falls back on error."""
+    if len(docs) <= 1:
+        return docs
+    ranker = _get_ranker()
+    if ranker is None:
+        return docs
+    try:
+        from flashrank import RerankRequest
+        passages = [{"id": i, "text": d.page_content} for i, d in enumerate(docs)]
+        ranked = ranker.rerank(RerankRequest(query=question, passages=passages))
+        if not ranked:
+            return docs
+        top_score = max(float(item["score"]) for item in ranked)
+        if top_score < 0.01:
+            return docs   # low-confidence rerank: preserve hybrid RRF ordering
+        reordered = []
+        for item in ranked:
+            doc = docs[item["id"]]
+            doc.metadata["rerank_score"] = float(item["score"])
+            reordered.append(doc)
+        return reordered
+    except Exception:
+        return docs
 
 
 # ---------- Model discovery ----------
@@ -125,6 +341,7 @@ def _expected_manifest(embed_model):
     doc_prefix, query_prefix = _embed_prefixes(embed_model)
     return {
         "version": INDEX_VERSION,
+        "parser": PARSER_NAME,
         "prefixes": [doc_prefix, query_prefix],
         "files": _pdf_manifest(),
     }
@@ -143,43 +360,41 @@ def index_is_stale(embed_model):
 
 def build_index(embed_model, chunk_size=800, chunk_overlap=150):
     manifest = _expected_manifest(embed_model)
-    docs = PyPDFDirectoryLoader(DATA_DIR).load()
+    docs, ocr_skipped = _load_pdfs(DATA_DIR)
     if not docs:
+        if ocr_skipped:
+            raise ValueError(
+                "PDFs loaded, but no selectable text was found (looks scanned). "
+                "Install Tesseract + pytesseract to enable OCR."
+            )
         raise ValueError(f"No PDFs found in '{DATA_DIR}'.")
 
-    cleaned_docs = []
-    for d in docs:
-        text = _clean_text(d.page_content)
-        if not text:
-            continue
-        d.page_content = text
-        if "source" in d.metadata:
-            d.metadata["source"] = os.path.basename(d.metadata["source"])
-        cleaned_docs.append(d)
+    chunks = _chunk_documents(docs, chunk_size=chunk_size, chunk_overlap=chunk_overlap)
+    if not chunks:
+        raise ValueError("PDFs loaded, but no usable text chunks were extracted.")
 
-    if not cleaned_docs:
-        raise ValueError("PDFs loaded, but no selectable text was found.")
-
-    splitter = RecursiveCharacterTextSplitter(
-        chunk_size=chunk_size, chunk_overlap=chunk_overlap
-    )
-    chunks = [c for c in splitter.split_documents(cleaned_docs) if c.page_content.strip()]
     db = FAISS.from_documents(chunks, _make_embeddings(embed_model), normalize_L2=True)
     db.save_local(index_path(embed_model))
     with open(_manifest_file(embed_model), "w") as f:
         json.dump(manifest, f)
-    return len(cleaned_docs), len(chunks)
+    return len(docs), len(chunks), ocr_skipped
 
 
 def load_index(embed_model):
-    return FAISS.load_local(
+    faiss_db = FAISS.load_local(
         index_path(embed_model),
         _make_embeddings(embed_model),
         allow_dangerous_deserialization=True,
         normalize_L2=True,
     )
+    docs = list(getattr(faiss_db.docstore, "_dict", {}).values())
+    doc_keys = [_doc_key(d) for d in docs]
+    tokenized = [_tokenize(d.page_content) for d in docs]
+    bm25 = BM25Okapi(tokenized) if tokenized and any(tokenized) else None
+    return HybridStore(faiss_db=faiss_db, docs=docs, bm25=bm25, doc_keys=doc_keys)
 
 
+# ---------- Follow-up question rewriting ----------
 _FOLLOWUP_START_RE = re.compile(
     r"^(and|also|but|or|so|then|what about|how about|tell me more|explain more|elaborate|continue|more on|why|when|where)\b",
     re.IGNORECASE,
@@ -231,25 +446,104 @@ def rewrite_question(question, history, llm_model, max_turns=6):
     return out
 
 
-# ---------- Question answering ----------
-def ask(question, db, llm_model, k=5, temperature=0.0, num_ctx=8192, min_similarity=0.35):
+# ---------- Hybrid retrieval & question answering ----------
+def _hybrid_retrieve(question, store, k=5, use_rerank=True):
+    """Fuse FAISS semantic hits with BM25 keyword hits using RRF, then optionally rerank."""
+    # Allow raw FAISS object if a caller passes one directly
+    if isinstance(store, HybridStore):
+        faiss_db, docs, bm25, doc_keys = store.faiss_db, store.docs, store.bm25, store.doc_keys
+    else:
+        faiss_db, docs, bm25, doc_keys = store, [], None, []
+
+    pool_k = max(k * 4, 20)
+    if docs:
+        pool_k = min(len(docs), pool_k)
+
+    dense_results = faiss_db.similarity_search_with_score(question, k=pool_k)
+    by_key = {}
+    dense_ranks = {}
+    for rank, (d, score) in enumerate(dense_results, start=1):
+        key = _doc_key(d)
+        # Clone metadata so cached docstore entries are never mutated across queries
+        doc_copy = Document(page_content=d.page_content, metadata=dict(d.metadata))
+        doc_copy.metadata["score"] = float(score)
+        doc_copy.metadata["similarity"] = _l2_sq_to_similarity(score)
+        doc_copy.metadata["bm25_score"] = 0.0
+        by_key[key] = doc_copy
+        dense_ranks[key] = rank
+
+    bm25_ranks = {}
+    meaningful = set(_meaningful_tokens(question))
+    if bm25 is not None and meaningful:
+        q_tokens = list(meaningful)
+        scores = bm25.get_scores(q_tokens)
+        ranked_idx = sorted(
+            (i for i, s in enumerate(scores) if s > 0),
+            key=lambda i: scores[i],
+            reverse=True,
+        )[:pool_k]
+        for rank, idx in enumerate(ranked_idx, start=1):
+            key = doc_keys[idx]
+            bm25_ranks[key] = rank
+            if key not in by_key:
+                orig = docs[idx]
+                doc_copy = Document(page_content=orig.page_content, metadata=dict(orig.metadata))
+                doc_copy.metadata["similarity"] = 0.0
+                by_key[key] = doc_copy
+            by_key[key].metadata["bm25_score"] = float(scores[idx])
+
+    fused = []
+    for key, doc in by_key.items():
+        dr = dense_ranks.get(key)
+        br = bm25_ranks.get(key)
+        rrf = (1.0 / (RRF_K + dr) if dr else 0.0) + (0.85 / (RRF_K + br) if br else 0.0)
+        doc.metadata["rrf_score"] = float(rrf)
+        if dr and br:
+            doc.metadata["match_type"] = "hybrid"
+        elif br:
+            doc.metadata["match_type"] = "keyword"
+        else:
+            doc.metadata["match_type"] = "semantic"
+        fused.append(doc)
+
+    fused.sort(key=lambda d: d.metadata["rrf_score"], reverse=True)
+
+    if use_rerank and fused:
+        rerank_pool = fused[: min(len(fused), max(k * 3, 12))]
+        fused = _rerank_docs(question, rerank_pool)
+
+    return fused
+
+
+def ask(
+    question,
+    db,
+    llm_model,
+    k=5,
+    temperature=0.0,
+    num_ctx=8192,
+    min_similarity=0.35,
+    use_rerank=True,
+):
     """Return (token_stream, matched_docs, rejected_docs)."""
-    results = db.similarity_search_with_score(question, k=k)
-    if not results:
+    candidates = _hybrid_retrieve(question, db, k=k, use_rerank=use_rerank)
+    if not candidates:
         return iter(["I couldn't find that in the documents."]), [], []
 
     matched, rejected = [], []
-    for d, score in results:
-        sim = _l2_sq_to_similarity(score)
-        d.metadata["score"] = float(score)
-        d.metadata["similarity"] = sim
-        if sim >= min_similarity:
+    for d in candidates:
+        sim = d.metadata.get("similarity", 0.0)
+        keyword_hit = d.metadata.get("bm25_score", 0.0) > 0
+        if sim >= min_similarity or keyword_hit:
             matched.append(d)
         else:
             rejected.append(d)
 
+    matched = matched[:k]
+    rejected = rejected[:k]
+
     if not matched:
-        best = max(d.metadata["similarity"] for d in rejected)
+        best = max(d.metadata.get("similarity", 0.0) for d in rejected)
         msg = (
             "I couldn't find that in the documents.\n\n"
             f"*(Closest match relevance: {best:.0%}, cutoff: {min_similarity:.0%})*"

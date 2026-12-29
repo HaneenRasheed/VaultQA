@@ -49,6 +49,8 @@ def _serialize_docs(docs):
             "source": os.path.basename(d.metadata.get("source", "document")),
             "page": d.metadata.get("page", 0) + 1,
             "similarity": d.metadata.get("similarity"),
+            "match_type": d.metadata.get("match_type"),
+            "rerank_score": d.metadata.get("rerank_score"),
             "text": d.page_content,
         })
     return out
@@ -61,8 +63,13 @@ def _render_sources(sources, label="Sources"):
         for s in sources:
             prefix = f"[{s['ref']}] " if s.get("ref") is not None else ""
             title = f"{prefix}{s['source']} (page {s['page']})"
-            if s.get("similarity") is not None:
-                title += f" · relevance {s['similarity']:.0%}"
+            if s.get("match_type"):
+                title += f" · {s['match_type']}"
+            if s.get("similarity") is not None and s["similarity"] > 0:
+                title += f" · semantic {s['similarity']:.0%}"
+            if s.get("rerank_score") is not None:
+                rr = s["rerank_score"]
+                title += f" · rerank {rr:.0%}" if rr >= 0.01 else " · rerank <1%"
             st.caption(title)
             st.text(s.get("text", s.get("snippet", "")))
 
@@ -98,13 +105,19 @@ with st.sidebar:
     use_memory = st.toggle(
         "Chat memory", value=True,
         help="Rewrites follow-up questions so they make sense on their own. "
-             "Adds one short LLM call per question.",
+             "Skips the extra LLM call for standalone questions.",
+    )
+
+    use_rerank = st.toggle(
+        "Rerank results", value=True,
+        help="Uses a lightweight local ONNX cross-encoder (FlashRank) to reorder "
+             "hybrid FAISS + BM25 candidates for higher precision.",
     )
 
     min_similarity = st.slider(
         "Minimum relevance (higher = stricter)", 0.0, 1.0, 0.35, 0.05,
-        help="Cosine similarity cutoff. Borderline questions are passed to the chat model "
-             "so it can still answer when relevant. Set to 0% to disable filtering.",
+        help="Cosine similarity cutoff for semantic matches. Strong exact keyword (BM25) "
+             "matches still pass. Set to 0% to disable filtering.",
     )
 
     st.divider()
@@ -166,12 +179,22 @@ with st.sidebar:
     if st.button("Build / rebuild index", icon=":material/build:", width="stretch"):
         try:
             with st.spinner(f"Embedding with {embed_model}..."):
-                pages, chunks = build_index(embed_model)
+                pages, chunks, ocr_skipped = build_index(embed_model)
             get_db.clear()
-            st.success(f"Indexed {pages} pages into {chunks} chunks.")
+            st.session_state.build_msg = f"Indexed {pages} pages into {chunks} chunks."
+            if ocr_skipped:
+                st.session_state.build_warn = (
+                    f"{len(ocr_skipped)} page(s) had little/no selectable text and OCR is unavailable "
+                    f"(install Tesseract + pytesseract): {', '.join(ocr_skipped[:5])}"
+                )
             st.rerun()
         except Exception as e:
             st.error(str(e))
+
+    if "build_msg" in st.session_state:
+        st.success(st.session_state.pop("build_msg"))
+    if "build_warn" in st.session_state:
+        st.warning(st.session_state.pop("build_warn"))
 
     msgs = st.session_state.get("messages", [])
     if msgs:
@@ -220,7 +243,11 @@ if stale:
     )
 
 db = get_db(embed_model)
-st.caption(f"Chat: `{llm_model}` · Embeddings: `{embed_model}` · k={k} · min relevance={min_similarity:.0%}")
+retrieval_mode = "hybrid (FAISS + BM25) + rerank" if use_rerank else "hybrid (FAISS + BM25)"
+st.caption(
+    f"Chat: `{llm_model}` · Embeddings: `{embed_model}` · "
+    f"{retrieval_mode} · k={k} · min relevance={min_similarity:.0%}"
+)
 
 if "messages" not in st.session_state:
     st.session_state.messages = []
@@ -262,7 +289,7 @@ if question := st.chat_input("Ask a question about the documents", submit_mode="
                     st.caption(f":material/search: Searched for: *{standalone}*")
 
             stream, matched, rejected = ask(
-                standalone, db, llm_model, k, temperature, num_ctx, min_similarity
+                standalone, db, llm_model, k, temperature, num_ctx, min_similarity, use_rerank
             )
 
             answer = st.write_stream(stream)
