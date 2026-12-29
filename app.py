@@ -5,8 +5,14 @@ from datetime import datetime
 import streamlit as st
 from rag import (
     DATA_DIR, list_ollama_models, split_models,
-    index_exists, index_is_stale, build_index, load_index, ask, rewrite_question,
+    index_exists, index_is_stale, indexed_sources, build_index, load_index, ask, rewrite_question,
 )
+
+STARTER_QUESTIONS = {
+    ":material/summarize: What is this document about?": "What is this document about?",
+    ":material/lightbulb: Key takeaways": "What are the key takeaways?",
+    ":material/group: Who prepared this?": "Who prepared this?",
+}
 
 st.set_page_config(page_title="VaultQA", page_icon=":material/library_books:", layout="wide")
 st.title("VaultQA")
@@ -243,10 +249,32 @@ if stale:
     )
 
 db = get_db(embed_model)
+available_sources = indexed_sources(db)
+selected_sources = available_sources
+if len(available_sources) > 1:
+    with st.sidebar:
+        st.divider()
+        selected_sources = st.multiselect(
+            "Search in documents",
+            available_sources,
+            default=available_sources,
+            help="Limit answers to selected PDFs so unrelated files don't bleed in.",
+        )
+
+active_sources = (
+    selected_sources
+    if len(selected_sources) < len(available_sources)
+    else None
+)
+scope_label = (
+    f" · docs: {len(selected_sources)}/{len(available_sources)}"
+    if active_sources is not None
+    else ""
+)
 retrieval_mode = "hybrid (FAISS + BM25) + rerank" if use_rerank else "hybrid (FAISS + BM25)"
 st.caption(
     f"Chat: `{llm_model}` · Embeddings: `{embed_model}` · "
-    f"{retrieval_mode} · k={k} · min relevance={min_similarity:.0%}"
+    f"{retrieval_mode} · k={k} · min relevance={min_similarity:.0%}{scope_label}"
 )
 
 if "messages" not in st.session_state:
@@ -262,7 +290,19 @@ for m in st.session_state.messages:
         if m.get("sources"):
             _render_sources(m["sources"], m.get("sources_label", "Sources"))
 
-if question := st.chat_input("Ask a question about the documents", submit_mode="disable"):
+if not st.session_state.messages:
+    picked = st.pills(
+        "Try asking",
+        list(STARTER_QUESTIONS.keys()),
+        label_visibility="collapsed",
+    )
+    if picked:
+        st.session_state.pending_question = STARTER_QUESTIONS[picked]
+        st.rerun()
+
+typed_question = st.chat_input("Ask a question about the documents", submit_mode="disable")
+pending_question = st.session_state.pop("pending_question", None)
+if question := (pending_question or typed_question):
     st.session_state.messages.append({"role": "user", "content": question})
     with st.chat_message("user"):
         st.markdown(question)
@@ -289,7 +329,8 @@ if question := st.chat_input("Ask a question about the documents", submit_mode="
                     st.caption(f":material/search: Searched for: *{standalone}*")
 
             stream, matched, rejected = ask(
-                standalone, db, llm_model, k, temperature, num_ctx, min_similarity, use_rerank
+                standalone, db, llm_model, k, temperature, num_ctx,
+                min_similarity, use_rerank, sources=active_sources,
             )
 
             answer = st.write_stream(stream)

@@ -169,6 +169,58 @@ def _extract_tables_markdown(page):
     return tables_md
 
 
+def _strip_repeated_lines(page_texts, min_pages=4, min_ratio=0.6):
+    """Remove boilerplate header/footer lines repeated across most pages of a PDF."""
+    if len(page_texts) < min_pages:
+        return page_texts
+    counts = {}
+    for text in page_texts:
+        seen = set()
+        for line in text.splitlines():
+            s = line.strip()
+            if s and len(s) <= 100 and s not in seen:
+                seen.add(s)
+                counts[s] = counts.get(s, 0) + 1
+    threshold = max(min_pages - 1, int(len(page_texts) * min_ratio + 0.9999))
+    boilerplate = {line for line, c in counts.items() if c >= threshold}
+    if not boilerplate:
+        return page_texts
+    cleaned = []
+    for text in page_texts:
+        kept = [line for line in text.splitlines() if line.strip() not in boilerplate]
+        cleaned.append(_clean_text("\n".join(kept)))
+    return cleaned
+
+
+def _dedupe_near_duplicates(docs, threshold=0.80):
+    """Drop lower-ranked chunks that heavily overlap an already-kept chunk."""
+    kept = []
+    kept_token_sets = []
+    for d in docs:
+        tokens = set(_meaningful_tokens(d.page_content)) or set(_tokenize(d.page_content))
+        if not tokens:
+            continue
+        is_dup = False
+        for prev in kept_token_sets:
+            union = len(tokens | prev)
+            if union and (len(tokens & prev) / union) >= threshold:
+                is_dup = True
+                break
+        if not is_dup:
+            kept.append(d)
+            kept_token_sets.append(tokens)
+    return kept
+
+
+def indexed_sources(store):
+    """Return sorted unique PDF filenames present in the loaded index."""
+    if isinstance(store, HybridStore):
+        docs = store.docs
+    else:
+        docs = list(getattr(getattr(store, "docstore", None), "_dict", {}).values())
+    return sorted({os.path.basename(d.metadata.get("source", "")) for d in docs if d.metadata.get("source")})
+
+
 def _load_pdfs(data_dir):
     """Load PDFs with PyMuPDF (reading-order sorted) and optional OCR fallback."""
     if not os.path.isdir(data_dir):
@@ -180,6 +232,7 @@ def _load_pdfs(data_dir):
 
     for fname in pdf_files:
         path = os.path.join(data_dir, fname)
+        raw_pages = []
         with pymupdf.open(path) as pdf:
             for page_idx, page in enumerate(pdf):
                 text = _clean_text(page.get_text("text", sort=True))
@@ -203,10 +256,16 @@ def _load_pdfs(data_dir):
                     if extra:
                         text = text + "\n\n" + "\n\n".join(extra)
 
-                meta = {"source": fname, "page": page_idx}
-                if used_ocr:
-                    meta["ocr"] = True
-                docs.append(Document(page_content=text, metadata=meta))
+                raw_pages.append((page_idx, text, used_ocr))
+
+        stripped_texts = _strip_repeated_lines([t for _, t, _ in raw_pages])
+        for (page_idx, _, used_ocr), text in zip(raw_pages, stripped_texts):
+            if not text:
+                continue
+            meta = {"source": fname, "page": page_idx}
+            if used_ocr:
+                meta["ocr"] = True
+            docs.append(Document(page_content=text, metadata=meta))
 
     return docs, ocr_skipped
 
@@ -447,7 +506,7 @@ def rewrite_question(question, history, llm_model, max_turns=6):
 
 
 # ---------- Hybrid retrieval & question answering ----------
-def _hybrid_retrieve(question, store, k=5, use_rerank=True):
+def _hybrid_retrieve(question, store, k=5, use_rerank=True, sources=None):
     """Fuse FAISS semantic hits with BM25 keyword hits using RRF, then optionally rerank."""
     # Allow raw FAISS object if a caller passes one directly
     if isinstance(store, HybridStore):
@@ -455,11 +514,27 @@ def _hybrid_retrieve(question, store, k=5, use_rerank=True):
     else:
         faiss_db, docs, bm25, doc_keys = store, [], None, []
 
+    allowed = None
+    if sources is not None:
+        allowed = {os.path.basename(s) for s in sources}
+        if not allowed:
+            return []
+
     pool_k = max(k * 4, 20)
     if docs:
         pool_k = min(len(docs), pool_k)
 
-    dense_results = faiss_db.similarity_search_with_score(question, k=pool_k)
+    if allowed is not None:
+        fetch_k = len(docs) if docs else max(pool_k * 3, 50)
+        dense_results = faiss_db.similarity_search_with_score(
+            question,
+            k=pool_k,
+            filter=lambda meta: os.path.basename(meta.get("source", "")) in allowed,
+            fetch_k=fetch_k,
+        )
+    else:
+        dense_results = faiss_db.similarity_search_with_score(question, k=pool_k)
+
     by_key = {}
     dense_ranks = {}
     for rank, (d, score) in enumerate(dense_results, start=1):
@@ -477,11 +552,11 @@ def _hybrid_retrieve(question, store, k=5, use_rerank=True):
     if bm25 is not None and meaningful:
         q_tokens = list(meaningful)
         scores = bm25.get_scores(q_tokens)
-        ranked_idx = sorted(
-            (i for i, s in enumerate(scores) if s > 0),
-            key=lambda i: scores[i],
-            reverse=True,
-        )[:pool_k]
+        eligible = (
+            i for i, s in enumerate(scores)
+            if s > 0 and (allowed is None or os.path.basename(docs[i].metadata.get("source", "")) in allowed)
+        )
+        ranked_idx = sorted(eligible, key=lambda i: scores[i], reverse=True)[:pool_k]
         for rank, idx in enumerate(ranked_idx, start=1):
             key = doc_keys[idx]
             bm25_ranks[key] = rank
@@ -507,6 +582,7 @@ def _hybrid_retrieve(question, store, k=5, use_rerank=True):
         fused.append(doc)
 
     fused.sort(key=lambda d: d.metadata["rrf_score"], reverse=True)
+    fused = _dedupe_near_duplicates(fused)
 
     if use_rerank and fused:
         rerank_pool = fused[: min(len(fused), max(k * 3, 12))]
@@ -524,9 +600,13 @@ def ask(
     num_ctx=8192,
     min_similarity=0.35,
     use_rerank=True,
+    sources=None,
 ):
     """Return (token_stream, matched_docs, rejected_docs)."""
-    candidates = _hybrid_retrieve(question, db, k=k, use_rerank=use_rerank)
+    if sources is not None and len(sources) == 0:
+        return iter(["No documents selected. Choose at least one PDF in the sidebar."]), [], []
+
+    candidates = _hybrid_retrieve(question, db, k=k, use_rerank=use_rerank, sources=sources)
     if not candidates:
         return iter(["I couldn't find that in the documents."]), [], []
 

@@ -16,6 +16,9 @@ VaultQA is a Retrieval-Augmented Generation (RAG) app that answers questions abo
 - **Smart chat memory**: rewrites follow-up questions into standalone queries only when needed, skipping extra LLM calls for standalone questions
 - **Streaming responses** with response timing and persistent source panels across chat history
 - **Safe PDF uploads**: sanitizes filenames, prevents silent overwrites (`_1`, `_2`), and lets you manage/delete files from the sidebar
+- **Document filter** (when multiple PDFs are indexed): limit retrieval to selected PDFs from the sidebar so unrelated files don't bleed into answers
+- **Starter question chips** on an empty chat for quick exploration of newly indexed documents
+- **Near-duplicate & boilerplate filtering**: strips repeated headers/footers across pages during indexing and removes heavily overlapping chunks before calling the LLM
 - **Markdown chat export** including rewritten queries and source citations
 - **Tunable settings**: chunks retrieved (`k`), temperature, context window, and cosine similarity relevance cutoff
 - **Fully offline** after the models are downloaded
@@ -102,8 +105,10 @@ Then in the sidebar:
 ```
 vaultQA/
 ├── app.py              # Streamlit UI
-├── rag.py              # Prefixed embeddings, chunking, FAISS, retrieval, generation
+├── rag.py              # PyMuPDF, adaptive chunking, FAISS+BM25 hybrid, FlashRank, generation
 ├── requirements.txt
+├── tests/
+│   └── test_vaultqa.py # Automated unit & AppTest smoke tests
 ├── data/               # Your PDFs (not committed)
 ├── faiss_index/        # Generated indexes + manifest.json per embedding model
 └── README.md
@@ -144,6 +149,12 @@ vaultQA/
 | Embedding model missing from the dropdown | Tick **Show all models in embedding list** |
 | Slow answers | Lower `k`, use a smaller model, turn off **Chat memory**, or confirm Ollama is using your GPU |
 | Weak or missing answers | Check the **Sources** / **Nearest chunks below cutoff** panel first; lower **Minimum relevance**, raise `k`, or try another embedding model |
+
+## Tests
+
+```bash
+python -m unittest discover -s tests -v
+```
 
 ## Limitations
 
