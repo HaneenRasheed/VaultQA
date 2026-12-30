@@ -9,13 +9,17 @@ from rag import (
 )
 
 STARTER_QUESTIONS = {
-    ":material/summarize: What is this document about?": "What is this document about?",
+    ":material/summarize: Summarize this document": "What is this document about?",
     ":material/lightbulb: Key takeaways": "What are the key takeaways?",
     ":material/group: Who prepared this?": "Who prepared this?",
 }
 
-st.set_page_config(page_title="VaultQA", page_icon=":material/library_books:", layout="wide")
-st.title("VaultQA")
+st.set_page_config(
+    page_title="VaultQA",
+    page_icon=":material/menu_book:",
+    layout="centered",
+    initial_sidebar_state="expanded",
+)
 
 
 @st.cache_resource(show_spinner="Loading index...")
@@ -65,80 +69,86 @@ def _serialize_docs(docs):
 def _render_sources(sources, label="Sources"):
     if not sources:
         return
-    with st.expander(label):
+    with st.expander(label, icon=":material/menu_book:"):
         for s in sources:
-            prefix = f"[{s['ref']}] " if s.get("ref") is not None else ""
-            title = f"{prefix}{s['source']} (page {s['page']})"
+            parts = []
+            if s.get("ref") is not None:
+                parts.append(f":blue-badge[[{s['ref']}]]")
+            parts.append(f"**{s['source']}** · p. {s['page']}")
             if s.get("match_type"):
-                title += f" · {s['match_type']}"
+                parts.append(f":gray-badge[{s['match_type']}]")
+            scores = []
             if s.get("similarity") is not None and s["similarity"] > 0:
-                title += f" · semantic {s['similarity']:.0%}"
+                scores.append(f"sim {s['similarity']:.0%}")
             if s.get("rerank_score") is not None:
                 rr = s["rerank_score"]
-                title += f" · rerank {rr:.0%}" if rr >= 0.01 else " · rerank <1%"
-            st.caption(title)
-            st.text(s.get("text", s.get("snippet", "")))
+                scores.append(f"rerank {rr:.0%}" if rr >= 0.01 else "rerank <1%")
+            st.markdown(" ".join(parts))
+            if scores:
+                st.caption(" · ".join(scores))
+            with st.container(border=True):
+                st.text(s.get("text", s.get("snippet", "")))
 
 
-# ---------- Sidebar: settings ----------
+def _build_export_markdown(msgs, llm_model, embed_model):
+    now = datetime.now()
+    lines = [
+        "# VaultQA chat export",
+        f"*{now:%Y-%m-%d %H:%M} · chat model: {llm_model} · embeddings: {embed_model}*",
+        "",
+    ]
+    for m in msgs:
+        who = "You" if m["role"] == "user" else "Assistant"
+        if m.get("rewritten"):
+            lines.append(f"*Searched for: {m['rewritten']}*\n")
+        lines.append(f"**{who}:** {m['content']}\n")
+        if m.get("sources"):
+            lines.append(f"**{m.get('sources_label', 'Sources')}:**")
+            for s in m["sources"]:
+                prefix = f"[{s['ref']}] " if s.get("ref") is not None else ""
+                item = f"- {prefix}{s['source']} (page {s['page']})"
+                if s.get("similarity") is not None:
+                    item += f" · relevance {s['similarity']:.0%}"
+                lines.append(item)
+            lines.append("")
+    return "\n".join(lines), f"chat_{now:%Y%m%d_%H%M}.md"
+
+
+# ---------- Check Ollama ----------
+try:
+    installed = list_ollama_models()
+except Exception:
+    st.title("VaultQA", anchor=False)
+    st.error("Can't reach Ollama. Start the Ollama app and refresh.", icon=":material/cloud_off:")
+    st.stop()
+
+chat_models, embed_models_detected = split_models(installed)
+if not chat_models:
+    chat_models = installed
+if not embed_models_detected:
+    embed_models_detected = installed
+
+os.makedirs(DATA_DIR, exist_ok=True)
+pdf_files = sorted(f for f in os.listdir(DATA_DIR) if f.lower().endswith(".pdf"))
+
+# ---------- Sidebar: calm, progressive-disclosure layout ----------
 with st.sidebar:
-    st.header("Settings", anchor=False)
+    st.subheader("VaultQA", anchor=False)
+    st.caption("Local PDF assistant powered by Ollama")
 
-    try:
-        installed = list_ollama_models()
-    except Exception:
-        st.error("Can't reach Ollama. Start the Ollama app and refresh.")
-        st.stop()
-
-    chat_models, embed_models = split_models(installed)
-    show_all = st.checkbox("Show all models in embedding list", value=False)
-    if show_all or not embed_models:
-        embed_models = installed
-    if not chat_models:
-        chat_models = installed
-
-    llm_model = st.selectbox("Chat model", chat_models)
-    embed_model = st.selectbox("Embedding model", embed_models)
-
-    if st.button("Refresh models", icon=":material/refresh:", width="stretch"):
-        st.rerun()
-    st.caption(f"{len(installed)} model(s) installed in Ollama")
-
-    k = st.slider("Chunks to retrieve (k)", 1, 12, 5)
-    temperature = st.slider("Temperature", 0.0, 1.0, 0.0, 0.1)
-    num_ctx = st.select_slider("Context window", [2048, 4096, 8192, 16384], value=8192)
-
-    use_memory = st.toggle(
-        "Chat memory", value=True,
-        help="Rewrites follow-up questions so they make sense on their own. "
-             "Skips the extra LLM call for standalone questions.",
-    )
-
-    use_rerank = st.toggle(
-        "Rerank results", value=True,
-        help="Uses a lightweight local ONNX cross-encoder (FlashRank) to reorder "
-             "hybrid FAISS + BM25 candidates for higher precision.",
-    )
-
-    min_similarity = st.slider(
-        "Minimum relevance (higher = stricter)", 0.0, 1.0, 0.35, 0.05,
-        help="Cosine similarity cutoff for semantic matches. Strong exact keyword (BM25) "
-             "matches still pass. Set to 0% to disable filtering.",
-    )
-
-    st.divider()
-    st.subheader("Documents", anchor=False)
-
-    # this key resets the uploader after each save
+    # Documents (primary workflow)
     if "uploader_key" not in st.session_state:
         st.session_state.uploader_key = 0
 
     uploads = st.file_uploader(
-        "Add PDFs", type="pdf", accept_multiple_files=True,
+        "Upload PDFs",
+        type="pdf",
+        accept_multiple_files=True,
         key=f"uploader_{st.session_state.uploader_key}",
+        label_visibility="collapsed",
+        help="Add PDFs with selectable text to your local library.",
     )
     if uploads:
-        os.makedirs(DATA_DIR, exist_ok=True)
         saved_names = []
         renamed_notes = []
         for f in uploads:
@@ -150,41 +160,50 @@ with st.sidebar:
             if final_name != f.name:
                 renamed_notes.append(f"`{f.name}` → `{final_name}`")
         st.session_state.uploader_key += 1
-        msg = f"Saved {len(saved_names)} file(s). Rebuild the index to include them."
+        msg = f"Saved {len(saved_names)} file(s). Build the index to include them."
         if renamed_notes:
             msg += " Renamed: " + ", ".join(renamed_notes) + "."
         st.session_state.upload_msg = msg
         st.rerun()
 
     if "upload_msg" in st.session_state:
-        st.success(st.session_state.pop("upload_msg"))
+        st.toast(st.session_state.pop("upload_msg"), icon=":material/upload_file:")
 
-    os.makedirs(DATA_DIR, exist_ok=True)
-    pdf_files = sorted(f for f in os.listdir(DATA_DIR) if f.lower().endswith(".pdf"))
-    st.caption(f"{len(pdf_files)} PDF(s) in `{DATA_DIR}/`")
-
-    with st.expander("Manage files"):
+    with st.expander(f"Files ({len(pdf_files)})", icon=":material/folder:"):
         if not pdf_files:
-            st.caption("No PDFs yet.")
+            st.caption("No PDFs yet. Drop files above to start.")
         for f in pdf_files:
             c1, c2 = st.columns([3, 2], vertical_alignment="center")
             c1.caption(f)
-            if c2.button("Delete", key=f"del_{f}", icon=":material/delete:", type="tertiary"):
+            if c2.button("Delete", key=f"del_{f}", icon=":material/delete:", type="tertiary", help=f"Remove {f}"):
                 os.remove(os.path.join(DATA_DIR, f))
                 st.rerun()
 
+    # Models
+    show_all = st.session_state.get("show_all_models", False)
+    embed_options = installed if show_all else embed_models_detected
+    llm_model = st.selectbox("Chat model", chat_models)
+    embed_model = st.selectbox("Embedding model", embed_options)
+
+    # Index status & action
     has_index = index_exists(embed_model)
     stale = has_index and index_is_stale(embed_model)
     if not has_index:
-        st.caption(":red[Index: not built for this embedding model]")
+        st.badge("Index not built", icon=":material/error:", color="red")
     elif stale:
-        st.caption(":orange[Index: out of date — rebuild recommended]")
+        st.badge("Needs rebuild", icon=":material/update:", color="orange")
     else:
-        st.caption(":green[Index: ready]")
+        st.badge("Index ready", icon=":material/check_circle:", color="green")
 
-    if st.button("Build / rebuild index", icon=":material/build:", width="stretch"):
+    build_label = "Build index" if not has_index else "Rebuild index"
+    if st.button(
+        build_label,
+        icon=":material/sync:",
+        type="primary" if (not has_index or stale) else "secondary",
+        width="stretch",
+    ):
         try:
-            with st.spinner(f"Embedding with {embed_model}..."):
+            with st.spinner(f"Indexing with {embed_model}..."):
                 pages, chunks, ocr_skipped = build_index(embed_model)
             get_db.clear()
             st.session_state.build_msg = f"Indexed {pages} pages into {chunks} chunks."
@@ -198,62 +217,73 @@ with st.sidebar:
             st.error(str(e))
 
     if "build_msg" in st.session_state:
-        st.success(st.session_state.pop("build_msg"))
+        st.toast(st.session_state.pop("build_msg"), icon=":material/check_circle:")
     if "build_warn" in st.session_state:
-        st.warning(st.session_state.pop("build_warn"))
+        st.warning(st.session_state.pop("build_warn"), icon=":material/warning:")
 
-    msgs = st.session_state.get("messages", [])
-    if msgs:
-        now = datetime.now()
-        lines = [
-            "# VaultQA chat export",
-            f"*{now:%Y-%m-%d %H:%M} · chat model: {llm_model} · embeddings: {embed_model}*",
-            "",
-        ]
-        for m in msgs:
-            who = "You" if m["role"] == "user" else "Assistant"
-            if m.get("rewritten"):
-                lines.append(f"*Searched for: {m['rewritten']}*\n")
-            lines.append(f"**{who}:** {m['content']}\n")
-            if m.get("sources"):
-                lines.append(f"**{m.get('sources_label', 'Sources')}:**")
-                for s in m["sources"]:
-                    prefix = f"[{s['ref']}] " if s.get("ref") is not None else ""
-                    item = f"- {prefix}{s['source']} (page {s['page']})"
-                    if s.get("similarity") is not None:
-                        item += f" · relevance {s['similarity']:.0%}"
-                    lines.append(item)
-                lines.append("")
-        st.download_button(
-            "Export chat",
-            "\n".join(lines),
-            file_name=f"chat_{now:%Y%m%d_%H%M}.md",
-            mime="text/markdown",
-            icon=":material/download:",
-            width="stretch",
+    # Document scope slot (populated right after index loads if multi-PDF)
+    scope_slot = st.container()
+
+    # Advanced controls tucked away cleanly
+    with st.expander("Advanced settings", icon=":material/tune:"):
+        st.checkbox("Show all models in embedding list", key="show_all_models")
+        if st.button("Refresh models", icon=":material/refresh:", width="stretch"):
+            st.rerun()
+        k = st.slider("Chunks to retrieve (k)", 1, 12, 5)
+        temperature = st.slider("Temperature", 0.0, 1.0, 0.0, 0.1)
+        num_ctx = st.select_slider("Context window", [2048, 4096, 8192, 16384], value=8192)
+        use_memory = st.toggle(
+            "Chat memory", value=True,
+            help="Rewrites follow-up questions so they make sense on their own. "
+                 "Skips the extra LLM call for standalone questions.",
+        )
+        use_rerank = st.toggle(
+            "Rerank results", value=True,
+            help="Uses a lightweight local ONNX cross-encoder (FlashRank) to reorder "
+                 "hybrid FAISS + BM25 candidates for higher precision.",
+        )
+        min_similarity = st.slider(
+            "Minimum relevance", 0.0, 1.0, 0.35, 0.05,
+            help="Cosine similarity cutoff for semantic matches. Exact keyword (BM25) "
+                 "matches still pass. Set to 0% to disable filtering.",
         )
 
-    if st.button("Clear chat", icon=":material/delete_sweep:", width="stretch"):
-        st.session_state.messages = []
-        st.rerun()
+    # Chat actions grouped in one clean row
+    msgs = st.session_state.get("messages", [])
+    with st.container(horizontal=True):
+        if msgs:
+            export_md, export_name = _build_export_markdown(msgs, llm_model, embed_model)
+            st.download_button(
+                "Export",
+                export_md,
+                file_name=export_name,
+                mime="text/markdown",
+                icon=":material/download:",
+                width="stretch",
+            )
+        if st.button("Clear chat", icon=":material/delete_sweep:", width="stretch", disabled=not msgs):
+            st.session_state.messages = []
+            st.rerun()
 
-# ---------- Main: chat ----------
-if not index_exists(embed_model):
-    st.info(f"No index for **{embed_model}** yet. Click **Build / rebuild index** in the sidebar.")
+# ---------- Main area ----------
+if not has_index:
+    st.title("VaultQA", anchor=False)
+    st.space("medium")
+    with st.container(border=True):
+        st.subheader("Get started", icon=":material/rocket_launch:")
+        st.markdown(
+            f"No index exists for **{embed_model}** yet.\n\n"
+            "1. Upload one or more PDFs in the sidebar.\n"
+            "2. Click **Build index**.\n"
+            "3. Ask questions and verify answers with exact citations."
+        )
     st.stop()
-
-if stale:
-    st.warning(
-        "Your documents or index settings changed since this index was built. "
-        "Click **Build / rebuild index** in the sidebar for best results."
-    )
 
 db = get_db(embed_model)
 available_sources = indexed_sources(db)
 selected_sources = available_sources
 if len(available_sources) > 1:
-    with st.sidebar:
-        st.divider()
+    with scope_slot:
         selected_sources = st.multiselect(
             "Search in documents",
             available_sources,
@@ -261,47 +291,57 @@ if len(available_sources) > 1:
             help="Limit answers to selected PDFs so unrelated files don't bleed in.",
         )
 
-active_sources = (
-    selected_sources
-    if len(selected_sources) < len(available_sources)
-    else None
-)
-scope_label = (
-    f" · docs: {len(selected_sources)}/{len(available_sources)}"
-    if active_sources is not None
-    else ""
-)
-retrieval_mode = "hybrid (FAISS + BM25) + rerank" if use_rerank else "hybrid (FAISS + BM25)"
-st.caption(
-    f"Chat: `{llm_model}` · Embeddings: `{embed_model}` · "
-    f"{retrieval_mode} · k={k} · min relevance={min_similarity:.0%}{scope_label}"
-)
+active_sources = selected_sources if len(selected_sources) < len(available_sources) else None
+
+# Clean, minimal header
+doc_count = len(selected_sources)
+doc_word = "document" if doc_count == 1 else "documents"
+st.title("VaultQA", anchor=False)
+st.caption(f"{doc_count} {doc_word} · `{llm_model}`")
+
+if stale:
+    st.warning(
+        "Your documents changed since this index was built. Click **Rebuild index** in the sidebar.",
+        icon=":material/warning:",
+    )
 
 if "messages" not in st.session_state:
     st.session_state.messages = []
 
+# Minimalist empty state with clickable starter chips
+if not st.session_state.messages:
+    st.space("large")
+    st.subheader("Ask anything about your documents.", anchor=False, text_alignment="center")
+    st.caption(
+        "Answers stay grounded in your local PDFs with exact source excerpts.",
+        text_alignment="center",
+    )
+    st.space("small")
+    with st.container(horizontal_alignment="center"):
+        picked = st.pills(
+            "Try asking",
+            list(STARTER_QUESTIONS.keys()),
+            label_visibility="collapsed",
+        )
+    if picked:
+        st.session_state.pending_question = STARTER_QUESTIONS[picked]
+        st.rerun()
+
+# Render conversation history
 for m in st.session_state.messages:
-    with st.chat_message(m["role"]):
+    avatar = ":material/auto_awesome:" if m["role"] == "assistant" else None
+    with st.chat_message(m["role"], avatar=avatar):
         if m.get("rewritten"):
-            st.caption(f":material/search: Searched for: *{m['rewritten']}*")
+            st.caption(f":material/search: *{m['rewritten']}*")
         st.markdown(m["content"])
         if m.get("meta"):
             st.caption(m["meta"])
         if m.get("sources"):
             _render_sources(m["sources"], m.get("sources_label", "Sources"))
 
-if not st.session_state.messages:
-    picked = st.pills(
-        "Try asking",
-        list(STARTER_QUESTIONS.keys()),
-        label_visibility="collapsed",
-    )
-    if picked:
-        st.session_state.pending_question = STARTER_QUESTIONS[picked]
-        st.rerun()
-
-typed_question = st.chat_input("Ask a question about the documents", submit_mode="disable")
+typed_question = st.chat_input("Ask a question about your documents…", submit_mode="disable")
 pending_question = st.session_state.pop("pending_question", None)
+
 if question := (pending_question or typed_question):
     st.session_state.messages.append({"role": "user", "content": question})
     with st.chat_message("user"):
@@ -312,26 +352,33 @@ if question := (pending_question or typed_question):
     sources_data = []
     sources_label = "Sources"
 
-    with st.chat_message("assistant"):
+    with st.chat_message("assistant", avatar=":material/auto_awesome:"):
         try:
             t0 = time.time()
 
-            standalone = question
-            if use_memory:
-                history = [
-                    m for m in st.session_state.messages[:-1]
-                    if not m["content"].startswith("Error:")
-                ]
-                with st.spinner("Understanding your question..."):
+            with st.status(":shimmer[Searching documents…]", type="compact") as status:
+                standalone = question
+                if use_memory:
+                    history = [
+                        m for m in st.session_state.messages[:-1]
+                        if not m["content"].startswith("Error:")
+                    ]
                     standalone = rewrite_question(question, history, llm_model)
-                if standalone != question:
-                    rewritten_display = standalone
-                    st.caption(f":material/search: Searched for: *{standalone}*")
+                    if standalone != question:
+                        rewritten_display = standalone
+                        st.caption(f":material/search: Searched for: *{standalone}*")
 
-            stream, matched, rejected = ask(
-                standalone, db, llm_model, k, temperature, num_ctx,
-                min_similarity, use_rerank, sources=active_sources,
-            )
+                stream, matched, rejected = ask(
+                    standalone, db, llm_model, k, temperature, num_ctx,
+                    min_similarity, use_rerank, sources=active_sources,
+                )
+                hit_count = len(matched)
+                label = (
+                    f"Found {hit_count} relevant excerpt{'s' if hit_count != 1 else ''}"
+                    if hit_count
+                    else "No matching excerpts above cutoff"
+                )
+                status.update(label=label, state="complete")
 
             answer = st.write_stream(stream)
             elapsed = time.time() - t0
@@ -347,7 +394,7 @@ if question := (pending_question or typed_question):
             _render_sources(sources_data, sources_label)
         except Exception as e:
             answer = f"Error: {e}"
-            st.error(answer)
+            st.error(answer, icon=":material/error:")
 
     st.session_state.messages.append({
         "role": "assistant",
